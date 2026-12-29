@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>OtpWindowLab</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6fa;color:#192638;font:16px/1.55 system-ui}main{max-width:1120px;width:92%;margin:4vh auto}
+header,nav,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid #d2dae4;padding-bottom:18px}small{font:bold 12px monospace;letter-spacing:1.5px;color:var(--ink)}
+b{background:var(--ink);color:white;border-radius:8px;padding:6px 9px;margin-right:9px}
+h1{font-size:clamp(29px,5vw,54px);line-height:1.1;letter-spacing:-.045em;margin:38px 0 12px;overflow-wrap:anywhere}
+p,footer{color:#465770}section{margin:22px 0;background:white;border:1px solid #dce1eb;border-radius:18px;padding:clamp(14px,3vw,27px);box-shadow:0 6px 25px #23325208}
+textarea{display:block;width:100%;font:14px/1.65 monospace;background:#f7f9fc;color:inherit;border:1px solid #c8d4e4;border-radius:10px;padding:14px;min-height:175px;white-space:pre;overflow:auto;margin:14px 0}
+button{font:600 14px system-ui;border:1px solid #d0dbe7;border-radius:9px;padding:11px 16px;background:white;color:var(--ink);cursor:pointer}
+button:hover{box-shadow:0 0 0 2px var(--ink)}button:disabled{opacity:.5;cursor:default}#run{background:var(--ink);color:white;border-color:transparent}
+table{width:100%;border-collapse:collapse;text-align:left;font:14px/1.5 system-ui}th,td{padding:12px;border-bottom:1px solid #e5eaf1;white-space:pre}
+th{background:#f4f7fb;color:#435571}tr.warn{background:#fff4e1;color:#794110}td:last-child{font-weight:bold}
+#grid{overflow:auto;max-height:450px;margin-top:18px}#status{color:var(--ink)}footer{font-size:13px}details{margin-top:14px}summary{cursor:pointer}
+</style>
+<body style="--ink:#254692"><main>
+<header><strong><b>07</b> Developer tools</strong><small>OFFLINE · MIT</small></header>
+<h1>OtpWindowLab</h1><p>Replay anonymized OTP delivery timing to see which codes arrived after a resend or with too little usable time.</p>
+<section><nav><strong>Input table</strong><nav><button id="sample">Load example</button><button id="pick">Open CSV</button></nav></nav>
+<input type="file" id="file" accept=".csv,.tsv,.txt" hidden>
+<textarea id="raw" aria-label="CSV or tab separated rows" spellcheck="false" autocomplete="off" autocorrect="off"></textarea>
+<nav><span>OTP आने के बाद बचा समय देखें।</span><button id="run">Analyze rows →</button></nav>
+<details><summary>Input rules and assumptions</summary><p>Use relative whole seconds from a shared origin, grouped by anonymous session. Use NA for missing delivery. Enter TTL in seconds. Each issuance immediately invalidates its predecessor. Less than 30 usable seconds is flagged. Never include phone numbers, tokens or codes.</p></details></section>
+<section><nav><strong id="status" role="status"></strong><nav><button id="csv">Export CSV</button><button id="json">JSON</button></nav></nav>
+<div id="grid"></div></section><footer>OtpWindowLab · v1.0 <span>Local processing · No upload · No account</span></footer></main>
+<script id="engine">
+"use strict";
+const example="session,issued,delivered,ttl\nS1,0,65,180\nS1,60,80,180\nS2,5,180,180\nS3,0,NA,120\nS4,0,125,120";
+const fields=example.split('\n')[0].split(',');
+function parse(raw) {
+  if(raw.length>1000000) throw Error('Maximum input size is 1 million characters');
+  raw=raw.replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n');
+  const sep=raw.split('\n',1)[0].includes('\t')?'\t':',';
+  const rows=[];let row=[],value='',quoted=false,closed=false;
+  for(let i=0;i<=raw.length;i++){
+    const c=raw[i]??'\n';
+    if(quoted){
+      if(c!=='"') value+=c;
+      else if(raw[i+1]==='"'){value+='"';i++}
+      else {quoted=false;closed=true}
+    }else if(c===sep||c==='\n'){
+      row.push(value.trim());value='';closed=false;
+      if(c==='\n'){
+        if(row.some(Boolean)) rows.push(row);
+        row=[];
+      }else if(row.length>fields.length) throw Error('Too many columns');
+    }else if(c==='"'&&!value&&!closed) quoted=true;
+    else if(closed||c==='"') throw Error('Check CSV quotation marks');
+    else value+=c;
+  }
+  if(quoted) throw Error('Unclosed quotation mark');
+  const head=rows.shift();
+  if(!head||head.length!==fields.length||fields.some((f,i)=>f!==head[i]))
+    throw Error('Expected columns: '+fields.join(', '));
+  if(!rows.length||rows.length>5000) throw Error('Use 1 to 5,000 data rows');
+  return rows.map((r,i)=>{
+    if(r.length!==fields.length||r.some(x=>!x||x.length>2000)) throw Error('Check fields in record '+(i+1));
+    return Object.fromEntries(fields.map((k,j)=>[k,r[j]]));
+  });
+}
+function num(s){
+  if(!/^\d{1,9}(\.\d{1,3})?$/.test(s))throw Error('Use nonnegative numbers with up to 3 decimals: '+s.slice(0,40));
+  return Number(s);
+}
+function integer(s){if(!/^\d{1,9}$/.test(s))throw Error('Expected a whole number');return num(s)}
+function date(s){
+  const d=new Date(s+'T00:00:00Z');
+  if(!/^\d{4}-\d\d-\d\d$/.test(s)||!Number.isFinite(+d)||d.toISOString().slice(0,10)!==s)throw Error('Invalid date: '+s.slice(0,20));
+  return +d/86400000;
+}
+const round=x=>Number(x.toFixed(3));
+function groups(rows,key){
+  const m=new Map();
+  for(const r of rows){
+    const k=r[key];
+    if(!m.has(k))m.set(k,[]);
+    m.get(k).push(r)
+  }
+  return m;
+}
+function unique(rows,key){
+  if(groups(rows,key).size!==rows.length) throw Error('Duplicate '+key);
+}
+function analyze(rows){
+  const out=[];
+  for(const [session,list] of groups(rows,'session')){
+    const events=list.map(r=>({start:integer(r.issued),at:r.delivered==='NA'?null:integer(r.delivered),ttl:integer(r.ttl)})).sort((a,b)=>a.start-b.start);
+    events.forEach(({start,at,ttl},i)=>{
+      const next=events[i+1]?.start??Infinity;
+      if(start===next||!ttl||(at!==null&&at<start))throw Error('Check issuance and delivery timeline');
+      const end=Math.min(next,start+ttl),usable=at===null?0:Math.max(0,end-at);
+      const status=at===null?'unknown delivery':at>=end?(next<start+ttl?'superseded':'expired'):usable<30?'short window':'OK';
+      out.push({session,attempt:i+1,delaySeconds:at===null?'—':at-start,usableSeconds:usable,status});
+    });
+  }
+  return out;
+}
+function run(raw){return analyze(parse(raw))}
+function csv(report){
+  function cell(v){
+    const s=String(v);
+    const safe=typeof v==='string'&&/^[=+@\-\t\r\n]/.test(s)?"'"+s:s;
+    return '"'+safe.replaceAll('"','""')+'"';
+  }
+  return [Object.keys(report[0]),...report.map(Object.values)].map(r=>r.map(cell).join(',')).join('\r\n');
+}
+</script>
+<script>
+const el=id=>document.getElementById(id);
+let report;
+function reset(text){
+  report=null;el('grid').replaceChildren();el('status').textContent=text;
+  el('csv').disabled=el('json').disabled=true;
+}
+function show(){
+  reset('Analyzing…');
+  try{
+    report=run(el('raw').value);
+    const count=report.filter(r=>r.status!=='OK').length;
+    const table=document.createElement('table');
+    function line(values,tag,warn){
+      const row=table.insertRow();
+      if(warn)row.className='warn';
+      for(const v of values){
+        const cell=document.createElement(tag);cell.textContent=v;row.append(cell);
+      }
+    }
+    line(Object.keys(report[0]),'th');
+    for(const r of report.slice(0,300))line(Object.values(r),'td',r.status!=='OK');
+    el('grid').append(table);
+    el('status').textContent=report.length+' results · '+count+' to review'+(report.length>300?' · showing first 300':'');
+    el('csv').disabled=el('json').disabled=false;
+  }catch(e){reset(e.message)}
+}
+function download(type){
+  const url=URL.createObjectURL(new Blob([type==='json'?JSON.stringify(report,null,2):'\ufeff'+csv(report)],{type:type==='json'?'application/json':'text/csv;charset=utf-8'}));
+  const a=document.createElement('a');a.href=url;a.download='OtpWindowLab.'+type;a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);
+}
+el('csv').onclick=()=>download('csv');el('json').onclick=()=>download('json');
+el('run').onclick=show;el('raw').oninput=()=>reset('Run analysis to refresh');
+el('sample').onclick=()=>{el('raw').value=example;show()};
+el('pick').onclick=()=>el('file').click();
+el('file').onchange=async e=>{
+  const f=e.target.files[0]; if(!f)return;
+  e.target.value='';
+  if(f.size>1000000)return reset('File too large (1 MB max)');
+  try{el('raw').value=await f.text();show()}catch{reset('Could not read file')}
+};
+el('sample').click();
+</script></body></html>
